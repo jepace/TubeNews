@@ -5686,6 +5686,88 @@ _SDK_PARAMS_REVIEWED_SAFE = {
 }
 
 
+def test_unknown_response_fields_do_not_break_the_transcript():
+    """A field the SDK does not model must not discard a transcript we paid for.
+
+    Regression: Supadata added ``source`` to the transcript payload. The SDK
+    builds its result with ``Transcript(**response)``, so every call raised
+    "Transcript.__init__() got an unexpected keyword argument 'source'" —
+    after the vendor had served and billed the response. The error read as a
+    generic call failure and returned "transient", so each video was retried
+    and billed again, and no SDK release had the field yet.
+    """
+    from supadata.types import Transcript
+    _tn._tolerate_unknown_supadata_fields()
+    parsed = Transcript(content="the council met", lang="en",
+                        available_langs=["en"], source="youtube")
+    assert parsed.content == "the council met"
+    assert parsed.lang == "en"
+
+
+def test_unknown_response_fields_are_reported_once(caplog):
+    """A new unknown field is logged — it means the SDK is behind the API."""
+    from supadata.types import Transcript
+    _tn._tolerate_unknown_supadata_fields()
+    _tn._SUPADATA_SEEN_UNKNOWN_FIELDS.discard("sparkle")
+    with caplog.at_level(logging.WARNING, logger="TubeNews"):
+        caplog.clear()
+        Transcript(content="a", lang="en", available_langs=[], sparkle=1)
+        Transcript(content="b", lang="en", available_langs=[], sparkle=2)
+    warnings = [r for r in caplog.records if "sparkle" in r.message]
+    assert len(warnings) == 1, "an unknown field should be reported once, not per call"
+
+
+def test_tolerating_unknown_fields_is_idempotent():
+    """Building several clients must not stack wrappers on the model."""
+    from supadata.types import Transcript
+    for _ in range(3):
+        _tn._tolerate_unknown_supadata_fields()
+    assert Transcript(content="x", lang="en", available_langs=[], source="yt").content == "x"
+
+
+def test_known_fields_still_reach_the_model():
+    """Tolerance must not silently swallow fields the SDK does understand."""
+    from supadata.types import TranscriptChunk
+    _tn._tolerate_unknown_supadata_fields()
+    chunk = TranscriptChunk(text="hello", offset=1200, duration=5, lang="en")
+    assert (chunk.text, chunk.offset, chunk.duration, chunk.lang) == ("hello", 1200, 5, "en")
+
+
+def test_genuine_misuse_still_raises():
+    """Only unexpected keyword *names* are dropped, not every TypeError.
+
+    The wrapper forwards positional arguments untouched, so a real mistake
+    still fails loudly instead of being swallowed along with the unknown
+    fields. (Every field on this model has a default, so a missing argument
+    cannot raise — too many positionals is the case that can.)
+    """
+    from supadata.types import Transcript
+    _tn._tolerate_unknown_supadata_fields()
+    with pytest.raises(TypeError):
+        Transcript("content", "en", [], "one argument too many")
+
+
+def test_an_unparseable_billed_response_backs_off(tmp_path, monkeypatch, caplog):
+    """A post-payment parse failure must stop further spending, not retry into it.
+
+    The vendor served and billed the response; retrying buys the identical
+    failure. Backing off bounds the waste, and staying transient means the
+    video is retried once the client is fixed rather than written off.
+    """
+    monkeypatch.setattr(_tn, "STATE_ROOT", tmp_path)
+
+    class _Client:
+        def transcript(self, **kwargs):
+            raise TypeError("Whatever.__init__() got an unexpected keyword argument 'x'")
+
+    with caplog.at_level(logging.ERROR, logger="TubeNews"):
+        result = _tn.fetch_transcript("vid12345678", _Client())
+
+    assert result is None, "transient, so the video is retried after a fix"
+    assert _tn._supadata_backoff_remaining() > 0, "further fetches must be paused"
+    assert any("billed" in r.message for r in caplog.records)
+
+
 def test_supadata_sdk_has_no_unreviewed_parameters():
     """Fail when the SDK gains a parameter we neither pass nor have vetted.
 

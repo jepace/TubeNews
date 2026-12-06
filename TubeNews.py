@@ -24,6 +24,7 @@ import calendar
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import html
+import inspect
 import json
 import logging
 import os
@@ -45,7 +46,9 @@ from typing import Any, Callable, Iterator, NotRequired, TypedDict
 import pytz
 import requests
 from feedgen.feed import FeedGenerator
+import supadata
 from supadata import Supadata, SupadataError
+from supadata.types import Transcript, TranscriptChunk
 
 # ---------------------------------------------------------------------------
 # Environment & paths
@@ -811,7 +814,11 @@ _SUPADATA_CYCLE_DAY_DEFAULT = 1
 # which lets a single unfetchable video consume the whole day's allowance.
 # Persisted to the usage file so it also survives a daemon restart.
 _SUPADATA_QUOTA_BACKOFF_SECONDS = 6 * 3600   # plan exhausted — hours, not minutes
-_SUPADATA_RATE_BACKOFF_SECONDS = 300         # per-minute rate limit — recovers quickly
+_SUPADATA_RATE_BACKOFF_SECONDS = 300
+# A response the SDK cannot parse is billed but useless, and every retry buys
+# the same failure. One hour bounds the waste without writing videos off; the
+# backoff is persisted, so it also outlives the restart that deploys a fix.
+_SUPADATA_SDK_MISMATCH_BACKOFF_SECONDS = 3600         # per-minute rate limit — recovers quickly
 _supadata_budget_lock = threading.Lock()
 
 
@@ -884,6 +891,56 @@ def _supadata_http_timeout() -> float:
         return float(_SUPADATA_HTTP_TIMEOUT)
 
 
+# Unknown response fields already reported; keeps the warning to once each.
+_SUPADATA_SEEN_UNKNOWN_FIELDS: set[str] = set()
+
+
+def _tolerate_unknown_supadata_fields() -> None:
+    """Let the SDK's response models ignore fields the vendor newly returns.
+
+    The SDK builds its result with ``Transcript(**response)``, so the moment
+    Supadata adds a key to that payload every call raises
+    ``TypeError: __init__() got an unexpected keyword argument``. That
+    happened with ``source`` in December 2026, and it is not a one-off: any
+    future field does the same, and the SDK is not always ahead of the API
+    (1.6.0 was the newest release at the time and still lacked the field).
+
+    This costs real money. The vendor served and billed the response; the
+    failure is on our side, after payment, and the old code logged it as a
+    generic call failure and returned "transient", so the video was retried
+    and billed again. Dropping unknown keys keeps the transcript we already
+    paid for.
+
+    Unknown fields are logged once each, because a new one is the signal that
+    the SDK is behind the API and worth a look.
+    """
+    for model in (Transcript, TranscriptChunk):
+        if model is None or getattr(model, "_tubenews_tolerant", False):
+            continue
+        known = set(inspect.signature(model.__init__).parameters) - {"self"}
+        original_init = model.__init__
+
+        def _init(self, *args, _orig=original_init, _known=known,
+                  _name=model.__name__, **kwargs):
+            unexpected = set(kwargs) - _known
+            if unexpected:
+                for field in sorted(unexpected):
+                    if field not in _SUPADATA_SEEN_UNKNOWN_FIELDS:
+                        _SUPADATA_SEEN_UNKNOWN_FIELDS.add(field)
+                        logger.warning(
+                            "Supadata: response carries %s.%s, which SDK "
+                            "version %s does not model - ignoring it. Check "
+                            "for an SDK update.",
+                            _name, field,
+                            getattr(supadata, "__version__", "unknown"),
+                        )
+                kwargs = {k: v for k, v in kwargs.items() if k in _known}
+            _orig(self, *args, **kwargs)
+
+        model.__init__ = _init
+        model._tubenews_tolerant = True
+
+
 def _make_supadata_client(api_key: str) -> Supadata:
     """Return a Supadata client whose HTTP calls cannot block forever.
 
@@ -893,6 +950,7 @@ def _make_supadata_client(api_key: str) -> Supadata:
     which no queue work happened at all. Wrap the session so every SDK request
     carries a deadline unless one was given explicitly.
     """
+    _tolerate_unknown_supadata_fields()
     client = Supadata(api_key=api_key)
     session = getattr(client, "session", None)
     if session is None or not hasattr(session, "request"):
@@ -1506,10 +1564,27 @@ def fetch_transcript(
                 url=url, lang="en", text=False, mode=_supadata_transcript_mode()
             )
         except TypeError as te:
-            # Supadata library error: likely a version mismatch in error constructor
-            # e.g., "SupadataError.__init__() got an unexpected keyword argument 'type'"
-            if "SupadataError" in str(te) and "__init__" in str(te):
-                logger.error(f"Supadata: Library error (version mismatch?) - {metadata}: {te}")
+            # The SDK builds its models with Model(**response), so a field the
+            # installed version does not know raises here — seen with
+            # SupadataError.type, and later with Transcript.source.
+            #
+            # This arrives *after* the vendor served and billed the response,
+            # so it is the expensive kind of failure: retrying pays again for
+            # a payload we still cannot read. _tolerate_unknown_supadata_fields
+            # should have absorbed an unknown field already, so reaching here
+            # means something the shim does not cover. Back off rather than
+            # keep paying, and stay transient so the video is retried once the
+            # client is fixed rather than written off.
+            if "__init__" in str(te):
+                logger.error(
+                    f"Supadata: SDK could not parse a response it was already "
+                    f"billed for (installed version "
+                    f"{getattr(supadata, '__version__', 'unknown')}) — pausing "
+                    f"fetches so retries stop spending credits on it. Check for "
+                    f"an SDK update - {metadata}: {te}"
+                )
+                _supadata_set_backoff(_SUPADATA_SDK_MISMATCH_BACKOFF_SECONDS,
+                                      "SDK cannot parse the vendor's response")
                 return None
             raise
 

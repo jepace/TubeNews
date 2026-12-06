@@ -1,6 +1,12 @@
 requests
 feedgen>=1.0.0
-supadata
+# Pinned: the SDK builds its response models with Model(**response), so a
+# field the pinned version does not know raises TypeError on a call the
+# vendor already billed. _tolerate_unknown_supadata_fields absorbs that,
+# but the tolerated field set is derived from the installed version, so
+# the version should move deliberately and be re-vetted for cost-relevant
+# parameters (see test_supadata_sdk_has_no_unreviewed_parameters).
+supadata==1.6.0
 flask
 werkzeug
 flask-login

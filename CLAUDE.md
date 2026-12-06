@@ -108,6 +108,21 @@ The hard caps are the backstop: they hold even if a future retry path is added w
 
 Current usage appears in the daemon heartbeat log every 5 minutes, and the effective mode plus both caps are logged once at startup (`_log_supadata_cost_posture`) — a non-native mode logs a WARNING, because the caps count requests and cannot bound spend when generation is on.
 
+**The SDK's response models are not forward-compatible.** It builds results with
+`Transcript(**response)`, so the moment Supadata adds a field the installed version
+does not know, every call raises `TypeError: __init__() got an unexpected keyword
+argument` — and it raises **after** the vendor served and billed the response. That
+happened with `source` in December 2026; the generic handler logged "Call failed" and
+returned transient, so each video retried and paid again, and no SDK release had the
+field yet (1.6.0 was the newest). `_tolerate_unknown_supadata_fields()` wraps
+`Transcript` and `TranscriptChunk` to drop unknown keys and warn once per field, so the
+transcript already paid for still arrives. If a parse failure gets past the shim,
+`fetch_transcript` sets `_SUPADATA_SDK_MISMATCH_BACKOFF_SECONDS` (1 h) rather than
+retrying into the same billed failure, and stays transient so the video is retried once
+the client is fixed instead of being written off. `supadata` is **pinned** in
+`requirements.txt` for this reason: the tolerated field set is derived from the
+installed version, so the version moves deliberately and gets re-vetted.
+
 ### Rule for any paid API
 
 **Pass every cost-relevant argument explicitly; never inherit an SDK default.**
