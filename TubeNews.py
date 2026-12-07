@@ -894,6 +894,12 @@ def _supadata_http_timeout() -> float:
 # Unknown response fields already reported; keeps the warning to once each.
 _SUPADATA_SEEN_UNKNOWN_FIELDS: set[str] = set()
 
+# The last budget-exhaustion message emitted, so a cap that stays reached is
+# reported once rather than every cycle. Hitting a cap is the budget working,
+# not an incident: at one message per cycle it produced 126 identical ERROR
+# lines in 10.5 hours and buried the failures worth reading.
+_SUPADATA_LAST_CAP_NOTICE: str = ""
+
 
 def _tolerate_unknown_supadata_fields() -> None:
     """Let the SDK's response models ignore fields the vendor newly returns.
@@ -1439,6 +1445,23 @@ def _reconcile_supadata_usage(config: dict) -> bool:
     return True
 
 
+def _log_budget_exhausted(state: str, message: str) -> None:
+    """Report a spent budget once per state, at INFO.
+
+    Reaching a cap is the budget doing its job, and the processor asks again
+    every cycle, so logging it per attempt produced 126 identical ERROR lines
+    in one night and drowned the entries that mattered. *state* changes when
+    the day rolls over or the count moves, so a genuinely new situation is
+    still reported; a cap that simply stays reached is not repeated.
+    """
+    global _SUPADATA_LAST_CAP_NOTICE  # noqa: PLW0603 - module-level dedupe marker
+    if state == _SUPADATA_LAST_CAP_NOTICE:
+        logger.debug(message)
+        return
+    _SUPADATA_LAST_CAP_NOTICE = state
+    logger.info(message)
+
+
 def _supadata_budget_reserve() -> bool:
     """Reserve one Supadata credit against both the daily and cycle bounds.
 
@@ -1482,13 +1505,15 @@ def _supadata_budget_reserve() -> bool:
         cycle_count = _int("cycle_count") if data.get("cycle_start") == cycle_start else 0
 
         if 0 < monthly_limit <= cycle_count:
-            logger.error(
+            _log_budget_exhausted(
+                f"cycle:{cycle_start}:{cycle_count}",
                 f"Supadata: Billing-cycle cap reached ({cycle_count}/{monthly_limit} since "
                 f"{cycle_start}) — no further transcript fetches until the plan resets"
             )
             return False
         if 0 < daily_limit <= day_count:
-            logger.error(
+            _log_budget_exhausted(
+                f"day:{today}:{day_count}",
                 f"Supadata: Daily cap reached ({day_count}/{daily_limit}) — "
                 f"deferring transcript fetches until tomorrow (UTC). "
                 f"{cycle_count}/{monthly_limit or '∞'} used this billing cycle."
@@ -5601,16 +5626,6 @@ def _daily_window_start(user_data: dict) -> float:
     if not usable:
         return time.time() - _SECONDS_PER_DAY
     return min(usable)
-
-
-def _mark_daily_run(user_dir: Path) -> None:
-    """Advance the shared window marker for this user."""
-    user_json_path = user_dir / "user.json"
-    raw = json.loads(user_json_path.read_text(encoding="utf-8"))
-    raw["last_daily_run"] = now_utc_iso()
-    tmp = user_json_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-    tmp.rename(user_json_path)
 
 
 def _todays_episode(user_dir: Path) -> dict | None:

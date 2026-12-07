@@ -207,6 +207,47 @@ have been replaced with named `TypedDict` classes.  Defined in `TubeNews.py`:
 from `TubeNews`.  See the "Data Contracts" section in `CLAUDE.md` for the full
 field listing.
 
+### Login rate-limiting is covered (resolved)
+
+This was listed as untestable because the suite disables rate limiting
+globally. `test_login_rate_limited_after_10_attempts` re-enables it for the
+duration of the test and asserts the 429, so the gap is closed. Note that a
+test which disables the limiter must restore it via `monkeypatch` — setting
+the flag directly leaks into this test and makes it pass vacuously.
+
+### Archive search, MCP endpoint and per-user API keys (December 2026)
+
+`tubenews_search.py` searches stories and transcripts with no MCP or Flask
+dependency; `mcp_server.py` exposes it over stdio for an admin, `POST /mcp`
+exposes it to users authenticated by per-user keys scoped to their
+subscriptions, and `GET /search` exposes it in the browser. Keys are hashed,
+shown once, rate-limited per key, logged per call and revocable by the user
+or an admin; an admin-only `scope=all` key reaches the whole archive and is
+re-checked against the live `admin_users` list on every request.
+
+### Daily digest and podcast share one selection (December 2026)
+
+They had separate cutoffs and filters, so neither set was a subset of the
+other. Both now read `last_daily_run`; the episode is the digest's selection
+truncated to podcast length, and the email links the day's audio.
+
+### CI had been failing since April 2026 (resolved November 2026)
+
+345 failed runs against 17 successes. The documented gate linted two files at
+a lenient threshold while CI linted every tracked file and failed on any
+message, so a local run reported clean. Pylint and mypy are both at zero, and
+`test_documented_gate_matches_ci` now fails if the documented commands stop
+matching the workflow.
+
+### Supadata SDK response models are not forward-compatible (December 2026)
+
+Supadata added a `source` field; the SDK builds `Transcript(**response)`, so
+every call raised `TypeError` *after* the vendor had billed it, and the
+generic handler retried — paying again each time.
+`_tolerate_unknown_supadata_fields()` drops unknown keys so the paid-for
+transcript still arrives, and a parse failure that gets past it now backs off
+instead of retrying into the same billed failure.
+
 ---
 
 ## Known Issues / Future Hardening
@@ -214,10 +255,4 @@ field listing.
 The following issues were identified in a QA sweep and deferred because they
 are low-risk in current usage or require larger refactoring to address cleanly.
 
-### Web UI — login/register rate-limiting behaviour untested
-
-Login and register routes are rate-limited (flask-limiter, 10/min and 5/min
-respectively).  Testing this requires firing many real requests to trip the
-limiter and verifying the 429 response; the test suite disables rate-limiting
-globally via `RATELIMIT_ENABLED = False`, so no simple unit test covers this
-path.  Acceptance-level or load tests would be the right vehicle.
+*(Nothing outstanding here at present.)*

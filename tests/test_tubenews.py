@@ -4015,6 +4015,46 @@ def test_yesterdays_episode_is_not_linked_as_todays(tmp_path):
     assert _tn_digest._todays_episode(tmp_path) is None
 
 
+# -- a spent budget is reported once, not every cycle --
+
+def test_a_reached_cap_is_logged_once_not_per_cycle(tmp_path, monkeypatch, caplog):
+    """Hitting a cap is the budget working, not an incident to repeat.
+
+    The processor retries every cycle, so logging per attempt produced 126
+    identical ERROR lines in 10.5 hours and buried the entries worth
+    reading.
+    """
+    monkeypatch.setattr(_tn, "STATE_ROOT", tmp_path)
+    monkeypatch.setitem(_tn._daemon_config, "supadata_daily_limit", 1)
+    monkeypatch.setitem(_tn._daemon_config, "supadata_monthly_limit", 0)
+    monkeypatch.setitem(_tn._daemon_config, "supadata_dynamic_daily", False)
+    monkeypatch.setattr(_tn, "_SUPADATA_LAST_CAP_NOTICE", "")
+
+    assert _tn._supadata_budget_reserve() is True   # spends the single credit
+    with caplog.at_level(logging.DEBUG, logger="TubeNews"):
+        caplog.clear()
+        for _ in range(5):
+            assert _tn._supadata_budget_reserve() is False
+
+    at_info = [r for r in caplog.records
+               if "Daily cap reached" in r.message and r.levelno >= logging.INFO]
+    assert len(at_info) == 1, f"expected one visible notice, got {len(at_info)}"
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], (
+        "a cap that is simply reached is not an error"
+    )
+
+
+def test_a_cap_reached_on_a_new_day_is_reported_again(tmp_path, monkeypatch, caplog):
+    """Deduplication must not silence a genuinely new situation."""
+    monkeypatch.setattr(_tn, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(_tn, "_SUPADATA_LAST_CAP_NOTICE", "")
+    with caplog.at_level(logging.INFO, logger="TubeNews"):
+        _tn._log_budget_exhausted("day:2026-10-14:26", "cap reached")
+        _tn._log_budget_exhausted("day:2026-10-14:26", "cap reached")
+        _tn._log_budget_exhausted("day:2026-10-15:31", "cap reached")
+    assert len([r for r in caplog.records if "cap reached" in r.message]) == 2
+
+
 # -- one daily window shared by the digest and the podcast --
 
 def test_daily_window_falls_back_to_the_older_markers():
@@ -4865,53 +4905,53 @@ def test_generate_daily_podcasts_skips_opted_out(tmp_path, monkeypatch):
 
 
 def test_generate_daily_podcasts_purges_old_episodes(tmp_path, monkeypatch):
-    """Episodes older than podcast_retention_days are deleted."""
+    """Episodes older than podcast_retention_days are deleted, and the feed drops them.
+
+    This test used to re-implement the purge loop inside itself and assert
+    on its own copy, so the production code was never run and the test could
+    not fail if the purge broke. It now generates a real episode and checks
+    what _generate_daily_podcasts actually left on disk.
+    """
     monkeypatch.setattr(_tn_digest, "STATE_ROOT", tmp_path)
     monkeypatch.setattr(_tn_digest, "STORAGE_ROOT", tmp_path)
     users_root = tmp_path / "users"
-    user_dir = _make_podcast_user(users_root, "uid1", "u@example.com", {})
+    user_dir = _make_podcast_user(users_root, "uid1", "u@example.com", {"UC_POD": []})
 
-    # Pre-populate podcast dir with an old episode (10 days old) and a recent one
     podcast_dir = user_dir / "podcast"
     podcast_dir.mkdir()
     old_date = (datetime.now(timezone.utc) - timedelta(days=10)).strftime("%Y-%m-%d")
-    recent_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    (podcast_dir / f"{old_date}.mp3").write_bytes(b"old")
-    (podcast_dir / f"{old_date}.json").write_text(
-        json.dumps({"date": old_date, "title": "Old", "duration_seconds": 1, "size_bytes": 3})
-    )
-    (podcast_dir / f"{recent_date}.mp3").write_bytes(b"new")
-    (podcast_dir / f"{recent_date}.json").write_text(
-        json.dumps({"date": recent_date, "title": "New", "duration_seconds": 1, "size_bytes": 3})
-    )
+    kept_date = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d")
+    for date_str, label in ((old_date, "Old"), (kept_date, "Kept")):
+        (podcast_dir / f"{date_str}.mp3").write_bytes(b"audio")
+        (podcast_dir / f"{date_str}.json").write_text(json.dumps(
+            {"date": date_str, "title": label, "duration_seconds": 1, "size_bytes": 5}))
 
-    # Patch _iter_all_users to yield only this user (with no channels so no new episode)
     def fake_iter():
-        data = json.loads((user_dir / "user.json").read_text())
-        data["_uid"] = "uid1"
-        data["_user_dir"] = user_dir
-        yield data
+        loaded = json.loads((user_dir / "user.json").read_text())
+        loaded["_uid"] = "uid1"
+        loaded["_user_dir"] = user_dir
+        yield loaded
+
     monkeypatch.setattr(_tn_digest, "_iter_all_users", fake_iter)
+    monkeypatch.setattr(_tn_digest, "_select_podcast_stories", lambda *a, **kw: [
+        {"title": "T", "channel_name": "Alpha", "body_text": "Body."}])
+    monkeypatch.setattr(_tn_digest, "_generate_podcast_script", lambda *a, **kw: "script")
+    monkeypatch.setattr(_tn_digest, "_tts_synthesize", lambda *a, **kw: b"ID3audio")
 
-    # Patch _select_podcast_stories to return empty (no new episode needed)
-    monkeypatch.setattr(_tn_digest, "_select_podcast_stories", lambda *a, **kw: [])
+    _tn_digest._generate_daily_podcasts({
+        "tts_api_key": "k", "base_url": "https://example.com",
+        "podcast_retention_days": 7,
+    })
 
-    # Manually call the purge logic by running _generate_daily_podcasts with retention=7
-    # It will skip generation but we test a different path; use a direct purge check instead.
-    # Simulate by calling _generate_daily_podcasts — it will skip (no stories) but
-    # won't purge because purge runs after episode generation.
-    # So instead test the purge directly by calling the private logic:
-    cutoff_date = (
-        datetime.now(timezone.utc) - timedelta(days=7)
-    ).strftime("%Y-%m-%d")
-    for old_mp3 in podcast_dir.glob("*.mp3"):
-        if old_mp3.stem < cutoff_date:
-            old_mp3.unlink(missing_ok=True)
-            (podcast_dir / f"{old_mp3.stem}.json").unlink(missing_ok=True)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    assert (podcast_dir / f"{today}.mp3").exists(), "today's episode was written"
+    assert (podcast_dir / f"{kept_date}.mp3").exists(), "inside the retention window"
+    assert not (podcast_dir / f"{old_date}.mp3").exists(), "older than retention"
+    assert not (podcast_dir / f"{old_date}.json").exists(), "sidecar goes with the audio"
 
-    # Old episode (10 days) should be gone; recent one should remain
-    assert not (podcast_dir / f"{old_date}.mp3").exists()
-    assert (podcast_dir / f"{recent_date}.mp3").exists()
+    feed = (user_dir / "podcast.xml").read_text()
+    assert old_date not in feed, "a purged episode must not stay in the feed"
+    assert kept_date in feed
 
 
 # ---------------------------------------------------------------------------
