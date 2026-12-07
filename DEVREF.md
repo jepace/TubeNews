@@ -308,6 +308,9 @@ links follow a config edit without a restart. `mcp` is not in
 |---|---|
 | `_build_digest_html(name, email, stories, feed_url, base_url)` | The HTML part: a one-line index of every story (within `_DIGEST_INDEX_RESERVE_BYTES`, omitted below `_DIGEST_INDEX_MIN_STORIES`, remainder counted), then full bodies grouped by channel within the rest of `_DIGEST_MAX_HTML_BYTES`. Each story shows its channel and AP dateline under the title, plus a link row matching the web feed: Watch source, Read transcript (omitted when `channel_slug`/`meeting_id` are absent) and Discuss on TubeNews. Budget is spent **before** grouping so the newest stories get the bodies. Titles, datelines and channel names are HTML-escaped; story links use the public `/article/<video_id>/<start_seconds>` page, which needs no token or session and carries comments. |
 | `_build_digest_text(name, stories, feed_url, base_url="")` | The plain-text alternative part, grouped the same way. Not length-budgeted — it is the fallback for a client that cannot render the HTML, so truncating it would remove the fallback. |
+| `_daily_window_start(user_data)` | Unix time both the digest and the podcast cover stories since. Prefers `last_daily_run`; falls back to the earliest of `last_digest_sent`/`last_podcast_generated` for installs predating it; else 24h ago. |
+| `_mark_daily_run(user_dir)` | Advances the shared marker. |
+| `_todays_episode(user_dir)` | Today's episode sidecar, but only when the MP3 exists — a failed synthesis can leave a sidecar with no audio, and linking that gives a dead download. |
 | `_group_stories_by_channel(stories)` | Groups while preserving arrival order: channels appear in the order their newest story did, stories stay newest-first within a channel. |
 | `_story_body_paragraphs(body_html)` | Renders the stored `<br>`-joined body as `<p>` elements with inline styles (email clients ignore stylesheets). |
 
@@ -324,7 +327,7 @@ rebuilds the per-user iTunes feed at `state/users/<uuid>/podcast.xml`.
 
 | Function | Purpose |
 |---|---|
-| `_select_podcast_stories(user_data, user_id, cutoff_ts)` | Unread stories since *cutoff_ts*, newest first, accumulated until `_PODCAST_TARGET_WORDS` (1300 ≈ 10 min at 130 WPM). Reuses `_scan_stories_since` for channel/attribution filtering, then drops anything in `read_articles`. |
+| `_select_podcast_stories(user_data, user_id, cutoff_ts)` | The digest's own selection, newest first, truncated at `_PODCAST_TARGET_WORDS` (1300 ≈ 10 min at 130 WPM) — so the episode is a prefix of the email. `_scan_stories_since` already excludes read articles and carries `body_html`, so this neither re-filters nor re-opens the files. |
 | `_generate_podcast_script(stories, user_name, date_str, config)` | One direct Gemini call (no JSON extraction) producing plain spoken prose: welcome → one segment per story → outro. Returns `None` on failure. |
 | `_split_text_for_tts(text, max_bytes)` | Splits a script into chunks that each fit *max_bytes* of **UTF-8** — sentence boundaries first, then word boundaries, then a hard character split for a single over-long word. Two invariants: no chunk exceeds the limit, and no text is dropped. Measures bytes because the Google cap is in bytes and Gemini emits multi-byte punctuation a character count would under-measure. |
 | `_tts_chunked(text, max_bytes, label, synth_one)` | Drives the split and concatenates the returned MP3 segments. Any failing chunk abandons the whole episode — a partial episode missing its middle is worse than none. |

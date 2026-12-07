@@ -3918,6 +3918,166 @@ def test_build_digest_html_escapes_name():
 
 # -- _send_daily_digests --
 
+# -- the podcast must not close the window the email reads --
+
+def _run_podcast_for(tmp_path, monkeypatch, digest_enabled: bool):
+    """Generate one episode for a user and return their saved user.json."""
+    users_root = tmp_path / "users"
+    user_dir = _make_podcast_user(users_root, "uid1", "u@example.com", {"UC_POD": []})
+    data = json.loads((user_dir / "user.json").read_text())
+    data["preferences"]["digest_email_enabled"] = digest_enabled
+    (user_dir / "user.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def fake_iter():
+        loaded = json.loads((user_dir / "user.json").read_text())
+        loaded["_uid"] = "uid1"
+        loaded["_user_dir"] = user_dir
+        yield loaded
+
+    monkeypatch.setattr(_tn_digest, "_iter_all_users", fake_iter)
+    monkeypatch.setattr(_tn_digest, "_select_podcast_stories", lambda *a, **kw: [
+        {"title": "T", "channel_name": "Alpha", "body_text": "Body."}])
+    monkeypatch.setattr(_tn_digest, "_generate_podcast_script", lambda *a, **kw: "script")
+    monkeypatch.setattr(_tn_digest, "_tts_synthesize", lambda *a, **kw: b"ID3audio")
+
+    _tn_digest._generate_daily_podcasts(
+        {"tts_api_key": "k", "base_url": "https://example.com"})
+    return json.loads((user_dir / "user.json").read_text())
+
+
+def test_podcast_leaves_the_window_open_for_the_digest(tmp_path, monkeypatch):
+    """The podcast runs an hour before the email and shares its window.
+
+    If it advanced the shared marker, the digest would wake an hour later,
+    find nothing newer than the marker, and send no email at all.
+    """
+    saved = _run_podcast_for(tmp_path, monkeypatch, digest_enabled=True)
+    assert saved.get("last_podcast_generated"), "its own marker still advances"
+    assert "last_daily_run" not in saved, (
+        "advancing the shared marker here would suppress today's digest"
+    )
+
+
+def test_podcast_closes_the_window_when_no_digest_will(tmp_path, monkeypatch):
+    """With the email off, nothing else advances the marker, so the podcast must.
+
+    Otherwise the window never moves and every episode repeats the backlog.
+    """
+    saved = _run_podcast_for(tmp_path, monkeypatch, digest_enabled=False)
+    assert saved.get("last_daily_run"), (
+        "with no digest to close the window, the podcast has to"
+    )
+
+
+# -- the email links today's episode --
+
+def test_digest_links_todays_episode(tmp_path):
+    """The audio exists an hour before the email; the email should say so."""
+    episode = {"date": "2026-10-14", "title": "TubeNews", "duration_seconds": 600}
+    url = "https://example.com/feed/tok/podcast.xml"
+    html = _tn_digest._build_digest_html(
+        "Alice", "a@example.com", [_digest_story()], "f", "https://example.com",
+        episode=episode, podcast_url=url)
+    assert url in html
+    assert "10 min" in html
+    text = _tn_digest._build_digest_text(
+        "Alice", [_digest_story()], "f", "https://example.com",
+        episode=episode, podcast_url=url)
+    assert url in text
+
+
+def test_digest_says_nothing_about_audio_when_there_is_none(tmp_path):
+    """No episode today means no dead link to one."""
+    html = _tn_digest._build_digest_html(
+        "Alice", "a@example.com", [_digest_story()], "f", "https://example.com")
+    assert "audio briefing" not in html
+    assert "podcast.xml" not in html
+
+
+def test_todays_episode_found_only_when_the_mp3_exists(tmp_path):
+    """The sidecar alone is not an episode — a failed synthesis leaves one."""
+    podcast_dir = tmp_path / "podcast"
+    podcast_dir.mkdir()
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    (podcast_dir / f"{today}.json").write_text(
+        json.dumps({"date": today, "duration_seconds": 300}))
+    assert _tn_digest._todays_episode(tmp_path) is None, (
+        "a sidecar with no audio must not be linked"
+    )
+    (podcast_dir / f"{today}.mp3").write_bytes(b"ID3")
+    assert _tn_digest._todays_episode(tmp_path)["duration_seconds"] == 300
+
+
+def test_yesterdays_episode_is_not_linked_as_todays(tmp_path):
+    podcast_dir = tmp_path / "podcast"
+    podcast_dir.mkdir()
+    (podcast_dir / "2020-01-01.mp3").write_bytes(b"ID3")
+    assert _tn_digest._todays_episode(tmp_path) is None
+
+
+# -- one daily window shared by the digest and the podcast --
+
+def test_daily_window_falls_back_to_the_older_markers():
+    """An existing install must not replay its backlog after upgrading.
+
+    last_daily_run did not exist before; the two older timestamps stand in
+    for it. The earlier of them is used, because covering a story twice is a
+    nuisance and missing one is a failure.
+    """
+    older = "2026-10-14T00:00:00Z"
+    newer = "2026-10-15T00:00:00Z"
+    start = _tn_digest._daily_window_start(
+        {"last_digest_sent": newer, "last_podcast_generated": older})
+    assert start == _tn_digest.iso8601_to_unix(older)
+
+
+def test_daily_window_prefers_the_shared_marker_once_set():
+    marker = "2026-10-16T00:00:00Z"
+    start = _tn_digest._daily_window_start(
+        {"last_daily_run": marker, "last_digest_sent": marker,
+         "last_podcast_generated": marker})
+    assert start == _tn_digest.iso8601_to_unix(marker)
+
+
+def test_daily_window_defaults_to_the_last_day_for_a_new_user():
+    start = _tn_digest._daily_window_start({})
+    assert 0 < time.time() - start <= _tn_digest._SECONDS_PER_DAY + 5
+
+
+def test_podcast_selects_the_digest_stories_in_order(monkeypatch):
+    """The episode is the top of the email, not a different selection.
+
+    The two used separate cutoffs and separate filters, so neither set was a
+    subset of the other and a listener could hear a story the email never
+    mentioned.
+    """
+    scanned = [
+        {"title": f"Story {i}", "channel_name": "Alpha",
+         "body_html": " ".join(f"word{n}" for n in range(200)),
+         "content_hash": f"h{i}", "video_id": f"v{i}", "start_seconds": 0}
+        for i in range(12)
+    ]
+    monkeypatch.setattr(_tn_digest, "_scan_stories_since",
+                        lambda *a, **k: scanned)
+    chosen = _tn_digest._select_podcast_stories({}, "uid", 0)
+    assert [c["title"] for c in chosen] == [s["title"] for s in scanned[:len(chosen)]], (
+        "the episode must be a prefix of the email, in the same order"
+    )
+    assert 0 < len(chosen) < len(scanned), "the word cap should have stopped it"
+
+
+def test_podcast_uses_the_body_the_scan_already_carried(monkeypatch):
+    """No second read of the story file; _scan_stories_since supplies it."""
+    monkeypatch.setattr(_tn_digest, "_scan_stories_since", lambda *a, **k: [
+        {"title": "T", "channel_name": "Alpha", "body_html": "One.<br>Two.",
+         "content_hash": "h"}])
+    def _boom(*_a, **_k):
+        raise AssertionError("story file should not be re-opened")
+    monkeypatch.setattr(_tn_digest, "parse_story_file", _boom)
+    chosen = _tn_digest._select_podcast_stories({}, "uid", 0)
+    assert chosen[0]["body_text"] == "One. Two."
+
+
 # -- digest body, channel grouping and the size budget --
 
 def _digest_story(i=0, channel="Alpha City", body=None, words=140):

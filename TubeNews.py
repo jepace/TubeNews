@@ -5256,7 +5256,9 @@ def _group_stories_by_channel(stories: list[dict]) -> list[tuple[str, list[dict]
     return list(grouped.items())
 
 
-def _build_digest_html(name: str, email: str, stories: list[dict], feed_url: str, base_url: str) -> str:
+def _build_digest_html(name: str, email: str, stories: list[dict], feed_url: str,
+                       base_url: str, episode: dict | None = None,
+                       podcast_url: str = "") -> str:
     """Build the HTML body for a daily digest email.
 
     *feed_url* must be an absolute URL (``base_url`` + ``/feed/<token>.html``)
@@ -5405,6 +5407,19 @@ def _build_digest_html(name: str, email: str, stories: list[dict], feed_url: str
             )
 
     body_html_out = "\n".join(sections)
+
+    episode_html = ""
+    if episode and podcast_url:
+        minutes = max(1, round(int(episode.get("duration_seconds", 0) or 0) / 60))
+        episode_html = (
+            '<p style="background:#f4f6f8;border-left:3px solid #1a73e8;'
+            'padding:0.7em 1em;margin:0 0 1.2em;font-size:0.95em">'
+            f'&#127911; <strong>Today\u2019s audio briefing</strong> '
+            f'({minutes} min) is ready \u2014 '
+            f'<a href="{_html.escape(podcast_url)}" style="color:#1a73e8">'
+            'open it in your podcast app</a>.</p>'
+        )
+
     story_count = len(stories)
     story_word = "story" if story_count == 1 else "stories"
     footer = (
@@ -5422,6 +5437,7 @@ def _build_digest_html(name: str, email: str, stories: list[dict], feed_url: str
 <head><meta charset="utf-8"></head>
 <body style="font-family:Georgia,serif;max-width:600px;margin:0 auto;padding:1.5em;color:#111">
   <p>Hi {name_escaped}, here are your {story_count} new {story_word} from TubeNews:</p>
+{episode_html}
 {index_html}
 {body_html_out}
   <p style="margin-top:2em"><a href="{feed_url}" style="color:#1a73e8">Open your full feed</a></p>
@@ -5432,7 +5448,8 @@ def _build_digest_html(name: str, email: str, stories: list[dict], feed_url: str
 
 
 def _build_digest_text(name: str, stories: list[dict], feed_url: str,
-                       base_url: str = "") -> str:
+                       base_url: str = "", episode: dict | None = None,
+                       podcast_url: str = "") -> str:
     """Plain-text alternative part for the digest.
 
     Sent alongside the HTML so clients that strip or refuse HTML still show
@@ -5447,6 +5464,10 @@ def _build_digest_text(name: str, stories: list[dict], feed_url: str,
         f"Hi {name}, here are your {len(stories)} new "
         f"{'story' if len(stories) == 1 else 'stories'} from TubeNews:",
     ]
+    if episode and podcast_url:
+        minutes = max(1, round(int(episode.get("duration_seconds", 0) or 0) / 60))
+        lines.extend(["",
+                      f"Today's audio briefing ({minutes} min): {podcast_url}"])
     for channel_name, channel_stories in _group_stories_by_channel(stories):
         lines.extend(["", "=" * 60, channel_name.upper(), "=" * 60, ""])
         for story in channel_stories:
@@ -5514,21 +5535,20 @@ def _send_daily_digests(config: dict) -> None:
         if not email or not feed_token:
             continue
 
-        last_sent_iso = user_data.get("last_digest_sent")
-        cutoff_ts: float
-        if last_sent_iso:
-            parsed = iso8601_to_unix(last_sent_iso)
-            cutoff_ts = parsed if parsed is not None else time.time() - _SECONDS_PER_DAY
-        else:
-            cutoff_ts = time.time() - _SECONDS_PER_DAY
-
+        cutoff_ts = _daily_window_start(user_data)
         stories = _scan_stories_since(user_data, user_id, cutoff_ts)
         if not stories:
             continue
 
         feed_url = f"{base_url}/feed/{feed_token}.html"
-        html_body = _build_digest_html(name, email, stories, feed_url, base_url)
-        text_body = _build_digest_text(name, stories, feed_url, base_url)
+        # The podcast runs an hour earlier, so today's episode usually exists
+        # by now; link it rather than leaving the reader to discover it.
+        episode = _todays_episode(user_data["_user_dir"])
+        podcast_url = f"{base_url}/feed/{feed_token}/podcast.xml" if episode else ""
+        html_body = _build_digest_html(name, email, stories, feed_url, base_url,
+                                       episode=episode, podcast_url=podcast_url)
+        text_body = _build_digest_text(name, stories, feed_url, base_url,
+                                       episode=episode, podcast_url=podcast_url)
         story_count = len(stories)
         story_word = "story" if story_count == 1 else "stories"
         try:
@@ -5544,6 +5564,8 @@ def _send_daily_digests(config: dict) -> None:
             user_json_path = user_dir / "user.json"
             raw = json.loads(user_json_path.read_text(encoding="utf-8"))
             raw["last_digest_sent"] = now_utc_iso()
+            # The shared marker both the digest and the podcast read.
+            raw["last_daily_run"] = raw["last_digest_sent"]
             tmp = user_json_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
             tmp.rename(user_json_path)
@@ -5556,6 +5578,53 @@ def _send_daily_digests(config: dict) -> None:
         logger.info(f"Daily digest: sent to {sent} user{'s' if sent != 1 else ''}")
 
 
+def _daily_window_start(user_data: dict) -> float:
+    """Unix time that today's digest and podcast both cover stories since.
+
+    One window, so the episode is an audio version of the email rather than
+    a different selection that happens to run an hour earlier. The two used
+    separate timestamps (``last_digest_sent`` and ``last_podcast_generated``)
+    and so drifted apart: neither set was a subset of the other, and a reader
+    could hear a story the email never mentioned.
+
+    ``last_daily_run`` is the shared marker. The older keys are read as a
+    fallback so an existing install does not replay its whole backlog on the
+    first run after upgrading; the earlier of the two is used, because
+    covering a story twice is a nuisance while missing one is a failure.
+    """
+    candidates = [
+        iso8601_to_unix(user_data[key])
+        for key in ("last_daily_run", "last_digest_sent", "last_podcast_generated")
+        if user_data.get(key)
+    ]
+    usable = [ts for ts in candidates if ts is not None]
+    if not usable:
+        return time.time() - _SECONDS_PER_DAY
+    return min(usable)
+
+
+def _mark_daily_run(user_dir: Path) -> None:
+    """Advance the shared window marker for this user."""
+    user_json_path = user_dir / "user.json"
+    raw = json.loads(user_json_path.read_text(encoding="utf-8"))
+    raw["last_daily_run"] = now_utc_iso()
+    tmp = user_json_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    tmp.rename(user_json_path)
+
+
+def _todays_episode(user_dir: Path) -> dict | None:
+    """Today's podcast episode for this user, if one was generated."""
+    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    sidecar = user_dir / "podcast" / f"{date_str}.json"
+    if not (user_dir / "podcast" / f"{date_str}.mp3").exists():
+        return None
+    try:
+        return json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"date": date_str, "title": f"TubeNews \u2014 {date_str}"}
+
+
 def _body_to_plain_text(body_html: str) -> str:
     """Convert body_html (HTML-escaped, <br>-joined) back to plain prose for TTS."""
     return html.unescape(body_html.replace("<br>", " ")).strip()
@@ -5564,36 +5633,32 @@ def _body_to_plain_text(body_html: str) -> str:
 def _select_podcast_stories(
     user_data: dict, user_id: str, cutoff_ts: float
 ) -> list[dict]:
-    """Select unread stories since *cutoff_ts* for podcast generation.
+    """Take today's digest stories, newest first, up to a readable length.
 
-    Reuses ``_scan_stories_since`` for channel/attribution/timestamp filtering.
-    Additionally skips stories already in ``read_articles``.  Accumulates
-    stories newest-first until the total estimated word count reaches
-    ``_PODCAST_TARGET_WORDS``.
+    Deliberately the *same* selection the email makes — ``_scan_stories_since``
+    with the same window — so the episode is an audio version of the digest
+    rather than a parallel feed. It differs only by stopping at
+    ``_PODCAST_TARGET_WORDS``, because ten minutes is the length and a busy
+    day's email does not fit in it.
+
+    It used to filter ``read_articles`` again, which ``_scan_stories_since``
+    already does, and re-open each story file for a body the scan now
+    carries.
 
     Returns a list of ``{"title", "channel_name", "body_text"}`` dicts.
     """
-    candidates = _scan_stories_since(user_data, user_id, cutoff_ts)
-    read_set = set(user_data.get("read_articles", []))
     selected: list[dict] = []
     total_words = 0
-    for story in candidates:
-        if story.get("content_hash") in read_set:
-            continue
-        try:
-            parsed = parse_story_file(story["file"])
-        except Exception:
-            continue
-        body_text = _body_to_plain_text(parsed.get("body_html", ""))
+    for story in _scan_stories_since(user_data, user_id, cutoff_ts):
+        body_text = _body_to_plain_text(story.get("body_html", ""))
         if not body_text:
             continue
-        word_count = len(body_text.split())
         selected.append({
             "title": story["title"],
             "channel_name": story["channel_name"],
             "body_text": body_text,
         })
-        total_words += word_count
+        total_words += len(body_text.split())
         if total_words >= _PODCAST_TARGET_WORDS:
             break
     return selected
@@ -5954,14 +6019,7 @@ def _generate_daily_podcasts(config: dict) -> None:
         user_id: str = user_data["_uid"]
         podcast_dir = user_dir / "podcast"
 
-        last_iso = user_data.get("last_podcast_generated")
-        cutoff_ts: float
-        if last_iso:
-            parsed_ts = iso8601_to_unix(last_iso)
-            cutoff_ts = parsed_ts if parsed_ts is not None else now - _SECONDS_PER_DAY
-        else:
-            cutoff_ts = now - _SECONDS_PER_DAY
-
+        cutoff_ts = _daily_window_start(user_data)
         stories = _select_podcast_stories(user_data, user_id, cutoff_ts)
         if not stories:
             logger.info("Podcast: no new unread stories for %s — skipping", email)
@@ -6026,6 +6084,11 @@ def _generate_daily_podcasts(config: dict) -> None:
         user_json_path = user_dir / "user.json"
         raw = json.loads(user_json_path.read_text(encoding="utf-8"))
         raw["last_podcast_generated"] = now_utc_iso()
+        # The podcast runs first and must not close the window the digest is
+        # about to read, or the email would find nothing new to send. It
+        # advances the shared marker only when no digest will.
+        if not user_data.get("preferences", {}).get("digest_email_enabled"):
+            raw["last_daily_run"] = raw["last_podcast_generated"]
         tmp = user_json_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
         tmp.rename(user_json_path)
