@@ -253,6 +253,19 @@ single unsalted hash is correct for a 32-byte random secret: nothing to
 brute-force or pre-compute, and a slow KDF would be paid on every MCP
 request. Passwords stay on werkzeug's hasher.
 
+### Archive search in the browser (`GET /search`)
+
+`serve_search` renders `search.html` using `tubenews_search` directly, scoped
+to the logged-in user's subscribed channels and (for stories) their
+`**Users:**` attribution — the same scoping `POST /mcp` applies. Links are
+built with `as_dict("")`, so they stay relative and in-site.
+
+Distinct from the `q=` filter on the feed views: that substring-matches
+stories already in the feed within `lookback_days=365`. `/search` runs the
+AND/phrase engine over the whole archive of the user's channels, and adds
+transcripts, which is the only route to a subject that was discussed but
+that no story covers. Hits in meetings with no story at all are badged.
+
 ### MCP over HTTP (`web/mcp_api.py`, `POST /mcp`)
 
 JSON-RPC, bearer-authenticated, answering plain JSON (the spec allows a JSON

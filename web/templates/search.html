@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block title %}Search — TubeNews{% endblock %}
+
+{% block content %}
+<div class="search-page">
+  <h1>Search the archive</h1>
+
+  <form method="get" action="{{ url_for('serve_search') }}" class="search-form">
+    <input type="search" name="q" value="{{ query }}" autofocus
+           placeholder='council budget, or "general plan"' class="search-input">
+    <select name="in" class="search-corpus">
+      <option value="stories" {% if corpus == 'stories' %}selected{% endif %}>Stories</option>
+      <option value="transcripts" {% if corpus == 'transcripts' %}selected{% endif %}>Transcripts</option>
+    </select>
+    <button type="submit" class="btn-copy">Search</button>
+  </form>
+
+  <p class="muted search-hint">
+    Every word must appear; wrap exact wording in &ldquo;double quotes&rdquo;.
+    <strong>Transcripts</strong> covers everything that was said in a meeting,
+    including subjects no story was ever written about &mdash; use it when
+    Stories turns up nothing.
+  </p>
+
+  {% if not has_channels %}
+    <p class="muted">Subscribe to a channel to search it.</p>
+
+  {% elif query and corpus == 'stories' %}
+    {% if stories %}
+      <p class="muted">{{ stories|length }} stor{{ 'y' if stories|length == 1 else 'ies' }}</p>
+      {% for s in stories %}
+      <article class="search-hit">
+        <h2><a href="{{ s.article_url }}">{{ s.title }}</a></h2>
+        <p class="search-meta">{{ s.channel }}{% if s.dateline %} &mdash; {{ s.dateline }}{% endif %}</p>
+        <p class="search-snippet">{{ s.snippet }}</p>
+        <p class="search-links">
+          <a href="{{ s.video_url }}" target="_blank" rel="noopener">&#9654; Watch this moment</a>
+        </p>
+      </article>
+      {% endfor %}
+    {% else %}
+      <p class="muted">
+        No stories matched. Stories are only written where your topics of
+        interest matched, so try
+        <a href="{{ url_for('serve_search', q=query, **{'in': 'transcripts'}) }}">searching transcripts</a>
+        &mdash; that covers everything that was said.
+      </p>
+    {% endif %}
+
+  {% elif query %}
+    {% if transcripts %}
+      <p class="muted">{{ transcripts|length }} meeting{{ '' if transcripts|length == 1 else 's' }}</p>
+      {% for t in transcripts %}
+      <article class="search-hit">
+        <h2><a href="{{ t.transcript_url }}">{{ t.video_title or t.channel }}</a></h2>
+        <p class="search-meta">
+          {{ t.channel }}{% if t.video_date %} &mdash; {{ t.video_date }}{% endif %}
+          &mdash; at {{ t.at }}
+          {% if not t.meeting_has_stories %}
+          <span class="pill pill-unverified" title="The news feed never wrote this meeting up">no story</span>
+          {% endif %}
+        </p>
+        <p class="search-snippet">{{ t.snippet }}</p>
+        <p class="search-links">
+          <a href="{{ t.video_url }}" target="_blank" rel="noopener">&#9654; Watch this moment</a>
+          <span class="story-links-sep">&middot;</span>
+          <a href="{{ t.transcript_url }}">&#128221; Read transcript</a>
+        </p>
+      </article>
+      {% endfor %}
+    {% else %}
+      <p class="muted">Nothing matched in the transcripts of your channels.</p>
+    {% endif %}
+  {% endif %}
+</div>
+{% endblock %}

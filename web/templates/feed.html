@@ -50,6 +50,7 @@
       <a class="hs-tab{% if is_archive %} hs-tab-active{% endif %}" href="{{ url_for('serve_read') }}{{ _ch }}">Read</a>
       <a class="hs-tab{% if is_all %} hs-tab-active{% endif %}" href="{{ url_for('serve_all') }}{{ _ch }}">All</a>
       <a class="hs-tab{% if is_popular %} hs-tab-active{% endif %}" href="{{ url_for('serve_popular') }}{{ _ch }}">Popular</a>
+      <a class="hs-tab" href="{{ url_for('serve_search') }}" title="Search the whole archive, including meeting transcripts">Search</a>
     {% elif channel_id %}
       <a class="hs-tab" href="{{ url_for('serve_feed') }}">Unread</a>
       <a class="hs-tab" href="{{ url_for('serve_starred') }}">Starred</a>

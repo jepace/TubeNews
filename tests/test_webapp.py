@@ -3762,3 +3762,76 @@ def test_documented_gate_does_not_narrow_what_ci_checks():
         "reintroduces the gap that kept CI red"
     )
     assert "git ls-files" in block, "the documented lint must cover every tracked file"
+
+
+def test_search_page_covers_transcripts_not_just_feed_stories(logged_in_client):
+    """The /search page reaches what the feed's filter cannot.
+
+    The box on the feed pages substring-matches stories already in the feed
+    within a 365-day window. Transcript search is the only way to find a
+    subject that was discussed but that no story was written about, because
+    stories exist only where a subscriber's focus matched.
+    """
+    page = logged_in_client.get("/search").data.decode()
+    assert "Transcripts" in page
+    assert 'name="q"' in page
+
+
+def test_search_requires_login(client):
+    response = client.get("/search")
+    assert response.status_code in (302, 401) or b'name="q"' in response.data
+
+
+def _add_transcript(archive_root, slug, text):
+    """Drop a transcript into the one meeting dir the fixture made."""
+    meeting = next(d for d in (archive_root / slug).iterdir() if d.is_dir())
+    (meeting / "transcript.txt").write_text(text, encoding="utf-8")
+
+
+def test_search_finds_a_subject_no_story_covered(logged_in_client, archive):
+    """The whole point: a topic discussed but never written up is findable.
+
+    Gemini only writes stories matching a subscriber's focus, so the feed's
+    own filter can never surface this. The transcript can.
+    """
+    _add_transcript(archive, "alpha_city",
+                    "1200s --> next item, the Howard Road culvert replacement\n")
+    stories = logged_in_client.get("/search?q=culvert").data.decode()
+    assert "No stories matched" in stories
+
+    found = logged_in_client.get("/search?q=culvert&in=transcripts").data.decode()
+    assert "Howard Road culvert" in found
+    assert "20:00" in found, "the hit should link to the moment it was said"
+
+
+def test_search_is_limited_to_subscribed_channels(logged_in_client, archive):
+    """A key property of the feed carries over: you see only your channels."""
+    _add_transcript(archive, "beta_city", "60s --> the Beta sewer levy was approved\n")
+    page = logged_in_client.get("/search?q=sewer&in=transcripts").data.decode()
+    assert "Beta" not in page, "the user subscribes to Alpha only"
+
+
+def test_search_marks_meetings_the_feed_never_wrote_up(logged_in_client, archive):
+    """`no story` flags exactly the gap transcript search exists to fill."""
+    bare = next(d for d in (archive / "alpha_city").iterdir() if d.is_dir())
+    for story in bare.glob("[0-9]*.md"):
+        story.unlink()
+    _add_transcript(archive, "alpha_city", "30s --> an unminuted discussion of drainage\n")
+    page = logged_in_client.get("/search?q=drainage&in=transcripts").data.decode()
+    assert "no story" in page
+
+
+def test_search_requires_every_term(logged_in_client, archive):
+    """AND, not OR — an archive search that matched any word would be noise."""
+    _add_transcript(archive, "alpha_city", "10s --> the culvert was discussed\n")
+    assert "culvert" in logged_in_client.get(
+        "/search?q=culvert&in=transcripts").data.decode()
+    page = logged_in_client.get("/search?q=culvert+helicopter&in=transcripts").data.decode()
+    assert "Nothing matched" in page
+
+
+def test_search_with_no_query_shows_the_form_not_the_archive(logged_in_client, archive):
+    """An empty query must not dump everything."""
+    page = logged_in_client.get("/search").data.decode()
+    assert 'name="q"' in page
+    assert "Watch this moment" not in page

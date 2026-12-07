@@ -17,6 +17,13 @@ TubeNews monitors YouTube channels, transcribes new videos via [Supadata](https:
 4. Saves AI-generated news stories as Markdown files
 5. Serves stories through a web UI; also publishes per-user and per-channel RSS feeds
 
+## Search
+
+Every page has a **Search** tab. It covers the stories in your channels and,
+switching the dropdown to **Transcripts**, everything that was *said* in
+those meetings — including subjects no story was ever written about, which
+is most of what a meeting contains. Results link to the moment in the video.
+
 ## Search the archive from Claude (MCP)
 
 TubeNews speaks MCP, so an AI assistant can search your archive — the stories

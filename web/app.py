@@ -69,6 +69,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
 import tubenews_apikeys as apikeys  # noqa: E402
+import tubenews_search as tn_search  # noqa: E402
 from TubeNews import (  # noqa: E402
     STORAGE_ROOT,
     STATE_ROOT,
@@ -1799,6 +1800,51 @@ def serve_all():
                            current_view_url=current_view,
                            lobotomy_enabled=lobotomy_enabled,
                            page=page, has_more=has_more)
+
+
+@app.route("/search")
+@login_required
+def serve_search():
+    """Search the archive, including transcripts of meetings with no story.
+
+    Distinct from the box on the feed pages, which substring-matches stories
+    already in your feed within a 365-day window. This runs the same engine
+    the MCP endpoint uses: AND over bare words and "quoted phrases", the
+    whole archive of your subscribed channels, and — the part the feed
+    cannot do — the transcripts themselves. A story only exists where your
+    focus matched, so anything nobody subscribed to was read and discarded;
+    transcript search is the only way back to it.
+
+    Scoped exactly as the feed is: subscribed channels, and stories
+    attributed to this user or to nobody in particular.
+    """
+    query = request.args.get("q", "").strip()[:200]
+    corpus = request.args.get("in", "stories")
+    if corpus not in ("stories", "transcripts"):
+        corpus = "stories"
+    allowed = set(current_user.channel_ids)
+
+    story_hits: list = []
+    transcript_hits: list = []
+    if query and allowed:
+        if corpus == "transcripts":
+            transcript_hits = tn_search.search_transcripts(
+                STORAGE_ROOT, query, limit=50, allowed_channel_ids=allowed)
+        else:
+            story_hits = tn_search.search_stories(
+                STORAGE_ROOT, query, limit=50, allowed_channel_ids=allowed,
+                user_id=current_user.get_id())
+
+    # Relative URLs: these links stay inside the site, so no base_url.
+    return render_template(
+        "search.html",
+        query=query,
+        corpus=corpus,
+        stories=[h.as_dict("") for h in story_hits],
+        transcripts=[h.as_dict("") for h in transcript_hits],
+        has_channels=bool(allowed),
+        body_classes=_prefs_to_classes(current_user._data.get("preferences", {})),
+    )
 
 
 @app.route("/starred")
