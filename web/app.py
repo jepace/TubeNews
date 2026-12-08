@@ -70,6 +70,9 @@ sys.path.insert(0, str(BASE_DIR))
 
 import tubenews_apikeys as apikeys  # noqa: E402
 import tubenews_search as tn_search  # noqa: E402
+from tubenews_version import (  # noqa: E402
+    deployed_version, read_daemon_status,
+)
 from TubeNews import (  # noqa: E402
     STORAGE_ROOT,
     STATE_ROOT,
@@ -1800,6 +1803,35 @@ def serve_all():
                            current_view_url=current_view,
                            lobotomy_enabled=lobotomy_enabled,
                            page=page, has_more=has_more)
+
+
+@app.route("/health")
+def health():
+    """Report what is deployed and whether the daemon is running it.
+
+    Public and unauthenticated: it exposes a short commit hash and liveness,
+    nothing about users or content, and it is only useful if it can be
+    reached from outside — checking a deploy by first logging in defeats the
+    point. It is the answer to "did both services pick up the new code?",
+    which a partial deploy otherwise hides completely.
+    """
+    web_build = deployed_version()
+    daemon = read_daemon_status(STATE_ROOT)
+    daemon_build = (daemon.get("version") or {}).get("commit", "unknown")
+    # A daemon on a different commit from the web app is the signature of a
+    # deploy where only one service was restarted.
+    in_step = daemon_build == web_build["commit"] != "unknown"
+    healthy = bool(daemon.get("running")) and in_step
+    return Response(
+        json.dumps({
+            "ok": healthy,
+            "web": web_build,
+            "daemon": daemon,
+            "services_in_step": in_step,
+        }, indent=2),
+        status=200 if healthy else 503,
+        mimetype="application/json",
+    )
 
 
 @app.route("/search")

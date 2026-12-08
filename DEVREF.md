@@ -253,6 +253,19 @@ single unsalted hash is correct for a 32-byte random secret: nothing to
 brute-force or pre-compute, and a slow KDF would be paid on every MCP
 request. Passwords stay on werkzeug's hasher.
 
+### Deployed version and health (`tubenews_version.py`, `GET /health`)
+
+| Function | Purpose |
+|---|---|
+| `deployed_version(base_dir=None)` | Reads `deployed_version.json` written by `deploy.sh`. Returns `commit`/`branch`/`dirty`/`deployed_at`, or `"unknown"` — never raises. |
+| `write_daemon_status(state_root, phase, age, extra)` | Called from the heartbeat each cycle; writes `state/daemon_status.json` atomically. Swallows `OSError`: status reporting must not break the daemon. |
+| `read_daemon_status(state_root)` | Adds `age_seconds` and `running` (false past `DAEMON_STALE_AFTER_SECONDS`, 15 min — two missed 5-minute beats). |
+
+`GET /health` is public and returns 503 unless the daemon is reporting **and**
+its commit matches the web app's. A mismatch is the signature of a deploy
+where only one service was restarted, which is otherwise invisible from
+outside. `deployed_version.json` is gitignored and written after rsync.
+
 ### Archive search in the browser (`GET /search`)
 
 `serve_search` renders `search.html` using `tubenews_search` directly, scoped

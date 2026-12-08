@@ -54,6 +54,36 @@ sudo rsync -av --delete \
     --exclude='contrib/' \
     "$SRC/" "$DEST/"
 
+# ---------------------------------------------------------------------------
+# Stamp what was deployed
+# ---------------------------------------------------------------------------
+# .git is excluded above, so nothing in the jail can work out which commit it
+# is running. Without this, a deploy that updated the web service but not the
+# daemon, or failed halfway, looks exactly like a healthy one from outside.
+# Written after rsync because --delete would remove it, and into DEST rather
+# than SRC so the stamp never lands in the repo.
+
+VERSION_COMMIT="$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+VERSION_BRANCH="$(git -C "$SRC" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+if [ -n "$(git -C "$SRC" status --porcelain 2>/dev/null)" ]; then
+    VERSION_DIRTY=true
+    echo "WARNING: deploying with uncommitted changes — the commit below does"
+    echo "         not fully describe what is now running."
+else
+    VERSION_DIRTY=false
+fi
+
+sudo sh -c "cat > '$DEST/deployed_version.json'" <<VERSION_JSON
+{
+  "commit": "$VERSION_COMMIT",
+  "branch": "$VERSION_BRANCH",
+  "dirty": $VERSION_DIRTY,
+  "deployed_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+VERSION_JSON
+
+echo "Deployed $VERSION_COMMIT ($VERSION_BRANCH)"
+
 echo ""
 
 # ---------------------------------------------------------------------------
@@ -88,6 +118,10 @@ if uname -s | grep -q FreeBSD; then
 fi
 
 echo "Done."
+echo ""
+echo "Confirm both services picked it up:"
+echo "  curl -s https://tubenews.org/health | python3 -m json.tool"
+echo "A daemon still on the old code shows a stale or mismatched commit there."
 
 # Remind operator to create config.json if this is a first deploy
 if [ ! -f "$DEST/config.json" ]; then

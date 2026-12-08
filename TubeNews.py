@@ -57,6 +57,7 @@ from supadata.types import Transcript, TranscriptChunk
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
 
+from tubenews_version import deployed_version, write_daemon_status
 from tubenews_utils import resolve_roots  # noqa: E402
 
 
@@ -4264,6 +4265,16 @@ def _heartbeat_thread(interval: float = 300.0) -> None:
                 logger.warning(msg + " — this phase is taking unusually long")
             else:
                 logger.info(msg)
+            # Also publish it, so /health can answer "is the daemon running,
+            # and is it running the code that was just deployed?" without
+            # anyone reading the log or logging in.
+            write_daemon_status(STATE_ROOT, phase, elapsed, {
+                "supadata": {"used_today": b["used_today"],
+                             "daily_limit": b["daily_limit"],
+                             "used_this_cycle": b["used_this_cycle"],
+                             "monthly_limit": b["monthly_limit"]},
+                "paused_seconds": int(paused),
+            })
         except Exception as exc:  # never let the liveness signal be what dies
             logger.warning(f"WebSub: heartbeat failed - {exc}")
 
@@ -5049,6 +5060,15 @@ def _run_daemon(config: dict) -> None:
         logger.error("TubeNews daemon: no channels configured — nothing to subscribe to.")
         return
 
+    # Say which build this is, so a daemon left on old code after a partial
+    # deploy is visible in the log rather than only by its behaviour.
+    _build = deployed_version()
+    logger.info(
+        "TubeNews daemon starting — build %s%s%s",
+        _build["commit"],
+        f" ({_build['branch']})" if _build["branch"] else "",
+        " WITH UNCOMMITTED CHANGES" if _build["dirty"] else "",
+    )
     _log_supadata_cost_posture()
 
     # Only talk to the hub about channels whose state actually needs changing.

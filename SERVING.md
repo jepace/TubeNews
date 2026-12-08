@@ -470,6 +470,23 @@ can have completely different feeds.
 
 ---
 
+## Checking what is deployed
+
+```sh
+curl -s https://tubenews.org/health | python3 -m json.tool
+```
+
+`ok: true` means the daemon is reporting and both services are on the same
+commit. Anything else returns **503** and says why:
+
+- *no status file* — the daemon has not started since this was deployed.
+- *last reported Ns ago* — it stopped. Check `service tubenews_daemon status`.
+- `services_in_step: false` — the web service restarted and the daemon did
+  not, so the daemon is still running the previous code. Restart it.
+
+`dirty: true` means the deploy was made from a working tree with uncommitted
+changes, so the commit does not fully describe what is running.
+
 ## Searching the archive from an AI client (MCP)
 
 There are two ways in, for two different people.

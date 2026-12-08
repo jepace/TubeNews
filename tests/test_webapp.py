@@ -3835,3 +3835,124 @@ def test_search_with_no_query_shows_the_form_not_the_archive(logged_in_client, a
     page = logged_in_client.get("/search").data.decode()
     assert 'name="q"' in page
     assert "Watch this moment" not in page
+
+
+def test_search_page_styles_do_not_leak_into_the_rest_of_the_ui():
+    """The search page's rules must stay scoped under .search-page.
+
+    Regression: the feed header's own box uses .search-input, and an
+    unscoped .search-input rule added for the search page overrode it with
+    flex-basis 18rem, stretching the header box into a large empty
+    rectangle across the toolbar. Shared class names between a page and a
+    global component are only safe when the page's rules are scoped.
+    """
+    css = (_repo_root() / "web" / "static" / "style.css").read_text()
+    page_block = css.split("/* Archive search page.", 1)[1]
+    offenders = [
+        line.split("{")[0].strip()
+        for line in page_block.splitlines()
+        if line.startswith(".") and "{" in line
+        and not line.startswith(".search-page")
+    ]
+    assert not offenders, (
+        f"unscoped selectors in the search-page block: {offenders}"
+    )
+
+
+def test_feed_header_search_box_keeps_its_compact_styling():
+    """The header input's own rule must still exist and stay compact."""
+    css = (_repo_root() / "web" / "static" / "style.css").read_text()
+    header_rule = [line for line in css.splitlines()
+                   if line.startswith(".search-input {")]
+    assert len(header_rule) == 1, "exactly one global .search-input rule"
+    assert "flex:" not in header_rule[0], (
+        "the header box must not be given a flex basis; that is what "
+        "stretched it across the toolbar"
+    )
+
+
+# -- /health: what is deployed, and is the daemon running it --
+
+def _write_version(root, commit="abc1234", dirty=False):
+    (root / "deployed_version.json").write_text(json.dumps({
+        "commit": commit, "branch": "main", "dirty": dirty,
+        "deployed_at": "2026-12-08T10:00:00Z"}))
+
+
+def test_health_reports_unhealthy_when_the_daemon_has_never_run(client, tmp_path, monkeypatch):
+    """No status file means the daemon has not started since this deploy."""
+    monkeypatch.setattr(webapp, "STATE_ROOT", tmp_path)
+    response = client.get("/health")
+    assert response.status_code == 503
+    assert response.get_json()["ok"] is False
+
+
+def test_health_is_ok_when_both_services_run_the_same_commit(client, tmp_path, monkeypatch):
+    import tubenews_version as tv
+    monkeypatch.setattr(webapp, "STATE_ROOT", tmp_path)
+    _write_version(tmp_path)
+    monkeypatch.setattr(webapp, "deployed_version",
+                        lambda *a, **k: tv.deployed_version(tmp_path))
+    tv.write_daemon_status(tmp_path, "sleeping", 3.0)
+    # The daemon stamps its own version from the code directory, so align it.
+    status = json.loads((tmp_path / tv.DAEMON_STATUS_FILENAME).read_text())
+    status["version"] = tv.deployed_version(tmp_path)
+    (tmp_path / tv.DAEMON_STATUS_FILENAME).write_text(json.dumps(status))
+
+    body = client.get("/health").get_json()
+    assert body["ok"] is True
+    assert body["services_in_step"] is True
+    assert body["daemon"]["phase"] == "sleeping"
+
+
+def test_health_flags_a_daemon_left_on_the_old_commit(client, tmp_path, monkeypatch):
+    """The signature of a deploy where only the web service was restarted.
+
+    This is the case that previously looked identical to a healthy server
+    from outside, and is why the daemon ran stale code unnoticed.
+    """
+    import tubenews_version as tv
+    monkeypatch.setattr(webapp, "STATE_ROOT", tmp_path)
+    _write_version(tmp_path, commit="newc0de")
+    monkeypatch.setattr(webapp, "deployed_version",
+                        lambda *a, **k: tv.deployed_version(tmp_path))
+    tv.write_daemon_status(tmp_path, "sleeping", 1.0)
+    status = json.loads((tmp_path / tv.DAEMON_STATUS_FILENAME).read_text())
+    status["version"] = {"commit": "old1234", "branch": "main", "dirty": False}
+    (tmp_path / tv.DAEMON_STATUS_FILENAME).write_text(json.dumps(status))
+
+    body = client.get("/health").get_json()
+    assert body["services_in_step"] is False
+    assert body["ok"] is False
+
+
+def test_health_flags_a_stale_daemon(client, tmp_path, monkeypatch):
+    """A daemon that stopped reporting is down, whatever commit it had."""
+    import tubenews_version as tv
+    monkeypatch.setattr(webapp, "STATE_ROOT", tmp_path)
+    _write_version(tmp_path)
+    stale = json.dumps({
+        "updated_at": "2020-01-01T00:00:00Z", "phase": "transcripts",
+        "version": {"commit": "abc1234"}})
+    (tmp_path / tv.DAEMON_STATUS_FILENAME).write_text(stale)
+    body = client.get("/health").get_json()
+    assert body["daemon"]["running"] is False
+    assert body["ok"] is False
+
+
+def test_health_never_raises_on_a_corrupt_status_file(client, tmp_path, monkeypatch):
+    """A broken advisory file must not take the endpoint down with it."""
+    import tubenews_version as tv
+    monkeypatch.setattr(webapp, "STATE_ROOT", tmp_path)
+    (tmp_path / tv.DAEMON_STATUS_FILENAME).write_text("{not json")
+    assert client.get("/health").status_code == 503
+
+
+def test_deploy_script_writes_the_version_stamp():
+    """deploy.sh must write the stamp, since .git is excluded from the jail."""
+    deploy = (_repo_root() / "deploy.sh").read_text()
+    assert "deployed_version.json" in deploy
+    assert "rev-parse --short HEAD" in deploy
+    assert deploy.index("rsync") < deploy.index("deployed_version.json"), (
+        "the stamp must be written after rsync, or --delete removes it"
+    )

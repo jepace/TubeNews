@@ -4,3 +4,4 @@ state/
 venv/
 __pycache__/
 .pytest_cache/
+deployed_version.json

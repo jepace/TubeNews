@@ -1320,17 +1320,22 @@ main:has(.feed-layout) {
 .api-key-table tr.muted td { opacity: 0.55; }
 .admin-key-row { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.25rem; font-size: 0.85rem; }
 
-/* Archive search page */
+/* Archive search page.
+   Every rule is scoped under .search-page. The feed header's own box already
+   uses .search-input (see above), so an unscoped rule here overrode it and
+   stretched the header box to flex-basis 18rem — a large empty rectangle
+   over the toolbar. Keep these selectors scoped. */
 .search-page { max-width: 48rem; margin: 0 auto; }
-.search-form { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
-.search-input { flex: 1 1 18rem; padding: 0.5rem 0.7rem; font-size: 1rem;
+.search-page .search-form { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
+.search-page .search-input { flex: 1 1 18rem; padding: 0.5rem 0.7rem; font-size: 1rem;
   border: 1px solid var(--border); border-radius: 4px;
   background: var(--bg); color: var(--fg); }
-.search-corpus { padding: 0.5rem; border: 1px solid var(--border); border-radius: 4px;
-  background: var(--bg); color: var(--fg); }
-.search-hint { font-size: 0.85rem; margin-bottom: 1.5rem; }
-.search-hit { border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 1.25rem; }
-.search-hit h2 { font-size: 1.1rem; margin: 0 0 0.25rem; }
-.search-meta { color: var(--muted); font-size: 0.85rem; margin: 0 0 0.5rem; }
-.search-snippet { margin: 0 0 0.5rem; }
-.search-links { font-size: 0.9rem; margin: 0; }
+.search-page .search-corpus { padding: 0.5rem; border: 1px solid var(--border);
+  border-radius: 4px; background: var(--bg); color: var(--fg); }
+.search-page .search-hint { font-size: 0.85rem; margin-bottom: 1.5rem; }
+.search-page .search-hit { border-bottom: 1px solid var(--border);
+  padding-bottom: 1rem; margin-bottom: 1.25rem; }
+.search-page .search-hit h2 { font-size: 1.1rem; margin: 0 0 0.25rem; }
+.search-page .search-meta { color: var(--muted); font-size: 0.85rem; margin: 0 0 0.5rem; }
+.search-page .search-snippet { margin: 0 0 0.5rem; }
+.search-page .search-links { font-size: 0.9rem; margin: 0; }
