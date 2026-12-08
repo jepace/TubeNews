@@ -480,6 +480,9 @@ curl -s https://tubenews.org/health | python3 -m json.tool
 commit. Anything else returns **503** and says why:
 
 - *no status file* — the daemon has not started since this was deployed.
+  It publishes its status within a second or two of starting, so if this
+  persists after a restart the daemon is genuinely not running: check
+  `service tubenews_daemon status` and the log for a startup failure.
 - *last reported Ns ago* — it stopped. Check `service tubenews_daemon status`.
 - `services_in_step: false` — the web service restarted and the daemon did
   not, so the daemon is still running the previous code. Restart it.

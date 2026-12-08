@@ -75,8 +75,9 @@ def read_daemon_status(state_root: Path) -> dict:
         data = json.loads(
             (state_root / DAEMON_STATUS_FILENAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"running": False, "reason": "no status file — daemon has not started "
-                                             "since this was deployed"}
+        return {"running": False,
+                "reason": "no status file — the daemon has not started since "
+                          "this was deployed, or has not finished starting"}
     updated = data.get("updated_at", "")
     age: float | None = None
     try:

@@ -52,6 +52,7 @@ sudo rsync -av --delete \
     --exclude='SERVING.md' \
     --exclude='TODO.md' \
     --exclude='contrib/' \
+    --exclude='deployed_version.json' \
     "$SRC/" "$DEST/"
 
 # ---------------------------------------------------------------------------
@@ -60,8 +61,10 @@ sudo rsync -av --delete \
 # .git is excluded above, so nothing in the jail can work out which commit it
 # is running. Without this, a deploy that updated the web service but not the
 # daemon, or failed halfway, looks exactly like a healthy one from outside.
-# Written after rsync because --delete would remove it, and into DEST rather
-# than SRC so the stamp never lands in the repo.
+# Written after rsync, and into DEST rather than SRC so the stamp never lands
+# in the repo. It is also excluded from rsync above: --delete would otherwise
+# remove the previous stamp on every run, leaving a window where /health
+# reports an unknown build.
 
 VERSION_COMMIT="$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 VERSION_BRANCH="$(git -C "$SRC" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"

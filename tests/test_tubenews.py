@@ -7275,3 +7275,28 @@ def test_unset_daily_limit_still_bounds_when_pacing_is_off(monkeypatch, tmp_path
     monkeypatch.setitem(T._daemon_config, "supadata_dynamic_daily", False)
     monkeypatch.delitem(T._daemon_config, "supadata_daily_limit", raising=False)
     assert T._supadata_daily_limit() == T._SUPADATA_DAILY_LIMIT_DEFAULT
+
+
+def test_heartbeat_publishes_status_before_its_first_sleep(tmp_path, monkeypatch):
+    """A restarted daemon must be visible at once, not after one interval.
+
+    The heartbeat slept before reporting, so state/daemon_status.json did
+    not exist for the first five minutes and /health said "the daemon has
+    not started" about a daemon that had — the exact confusion /health was
+    added to remove.
+    """
+    import threading as _threading
+    import tubenews_version as tv
+    monkeypatch.setattr(_tn, "STATE_ROOT", tmp_path)
+
+    _tn._set_cycle_phase("starting")
+    _threading.Thread(target=lambda: _tn._heartbeat_thread(60), daemon=True).start()
+
+    status_file = tmp_path / tv.DAEMON_STATUS_FILENAME
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not status_file.exists():
+        time.sleep(0.02)
+    assert status_file.exists(), (
+        "status must be published immediately, not after the first interval"
+    )
+    assert tv.read_daemon_status(tmp_path)["running"] is True

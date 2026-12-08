@@ -4240,9 +4240,15 @@ def _heartbeat_thread(interval: float = 300.0) -> None:
 
     Runs on its own clock so a blocked or slow cycle still produces output,
     naming the phase it is stuck in rather than simply going quiet.
+
+    Reports **before** sleeping, not after. Sleeping first meant
+    ``state/daemon_status.json`` did not exist until five minutes after
+    startup, so ``/health`` said "the daemon has not started" about a daemon
+    that had — indistinguishable from one that genuinely failed to come up,
+    which is exactly the question /health exists to answer. The first report
+    also confirms in the log which build is running.
     """
     while True:
-        time.sleep(interval)
         try:
             phase, elapsed = _cycle_phase_status()
             b = supadata_budget_status()
@@ -4277,6 +4283,7 @@ def _heartbeat_thread(interval: float = 300.0) -> None:
             })
         except Exception as exc:  # never let the liveness signal be what dies
             logger.warning(f"WebSub: heartbeat failed - {exc}")
+        time.sleep(interval)
 
 
 def _wsb_processor_thread(config: dict) -> None:
