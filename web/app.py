@@ -343,7 +343,8 @@ def _send_verification_email(email: str, token: str, base_url: str) -> bool:
   <h2>Verify your TubeNews email</h2>
   <p>Thanks for signing up! Click the button below to verify your email address and activate your account.</p>
   <p>
-    <a href="{verify_url}" style="display:inline-block;background-color:#1a73e8;color:white;padding:0.75em 1.5em;text-decoration:none;border-radius:4px;font-weight:bold">Verify Email</a>
+    <a href="{verify_url}" style="display:inline-block;background-color:#1a73e8;color:white;
+padding:0.75em 1.5em;text-decoration:none;border-radius:4px;font-weight:bold">Verify Email</a>
   </p>
   <p style="color:#666;font-size:0.9em">Or copy this link: <a href="{verify_url}">{verify_url}</a></p>
   <p style="color:#999;font-size:0.85em;margin-top:2em">This link expires in 24 hours. If you didn't create a TubeNews account, you can ignore this email.</p>
@@ -1553,18 +1554,15 @@ def serve_feed_public(token: str):
     abort(404)
 
 
-@app.route("/article/<video_id>/<int:start_seconds>")
-def serve_article(video_id: str, start_seconds: int):
-    """Render a public article page by video_id and start_seconds — no login required."""
+def _find_story(video_id: str, start_seconds: int) -> dict[str, Any] | None:
+    """Locate one story by video ID and segment start, or None.
+
+    Shared by the public article page and the Lobotomy push, so both describe
+    the same story the same way. A full scan of ``content/``, like every other
+    reader here: the filesystem is the database.
+    """
     if not STORAGE_ROOT.is_dir():
-        abort(404)
-
-    # Find the story matching video_id and start_seconds
-    story: dict[str, Any] | None = None
-    story_path = None
-    channel_slug = None
-    meeting_id = None
-
+        return None
     for channel_dir in [d for d in STORAGE_ROOT.iterdir()
                         if d.is_dir() and d.name != "users" and not d.name.startswith("_")]:
         for meeting_dir in [d for d in channel_dir.iterdir() if d.is_dir()]:
@@ -1575,48 +1573,50 @@ def serve_article(video_id: str, start_seconds: int):
                 meta = json.loads(meta_path.read_text())
                 if meta.get("video_id") != video_id:
                     continue
-                # Found the video; now find the story with matching start_seconds
                 for story_file in meeting_dir.glob("[0-9]*.md"):
                     s = parse_story_file(story_file)
-                    if s.get("start_seconds") == start_seconds:
-                        # A plain dict, not the ParsedStory itself: the
-                        # channel and comment fields below belong to serving,
-                        # not to what parse_story_file promises to return.
-                        story = dict(s)
-                        story_path = story_file
-                        channel_slug = channel_dir.name
-                        meeting_id = meeting_dir.name
-
-                        # Fetch channel info
-                        channel_info = _channel_info_for_dir(channel_dir)
-                        if channel_info:
-                            story["channel_name"] = channel_info.get("channel_name", channel_slug.replace("_", " "))
-                            story["channel_id"] = channel_info.get("channel_id", "")
-                        story["channel_slug"] = channel_slug
-                        story["meeting_id"] = meeting_id
-                        story["story_filename"] = story_file.name
-
-                        # Load comment count
-                        comment_file = story_path.parent / f"{story_path.stem}_comments.json"
-                        if comment_file.exists():
-                            try:
-                                comments = json.loads(comment_file.read_text())
-                                story["comment_count"] = len(comments)
-                            except Exception:
-                                story["comment_count"] = 0
-                        else:
-                            story["comment_count"] = 0
-
-                        break
+                    if s.get("start_seconds") != start_seconds:
+                        continue
+                    # A plain dict, not the ParsedStory itself: the channel
+                    # fields below belong to serving, not to what
+                    # parse_story_file promises to return.
+                    story: dict[str, Any] = dict(s)
+                    channel_info = _channel_info_for_dir(channel_dir)
+                    if channel_info:
+                        story["channel_name"] = channel_info.get(
+                            "channel_name", channel_dir.name.replace("_", " "))
+                        story["channel_id"] = channel_info.get("channel_id", "")
+                    story["channel_slug"] = channel_dir.name
+                    story["meeting_id"] = meeting_dir.name
+                    story["story_filename"] = story_file.name
+                    story["story_path"] = story_file
+                    story["video_id"] = video_id
+                    story["video_title"] = meta.get("video_title", "")
+                    return story
             except Exception as exc:
                 logger.warning(f"Skipping {meeting_dir}: {exc}")
                 continue
+    return None
 
-        if story:
-            break
 
-    if not story:
+@app.route("/article/<video_id>/<int:start_seconds>")
+def serve_article(video_id: str, start_seconds: int):
+    """Render a public article page by video_id and start_seconds — no login required."""
+    if not STORAGE_ROOT.is_dir():
         abort(404)
+
+    story = _find_story(video_id, start_seconds)
+    if story is None:
+        abort(404)
+
+    # Load comment count
+    comment_file = story["story_path"].parent / f"{story['story_path'].stem}_comments.json"
+    story["comment_count"] = 0
+    if comment_file.exists():
+        try:
+            story["comment_count"] = len(json.loads(comment_file.read_text()))
+        except Exception:
+            story["comment_count"] = 0
 
     # Render the article template
     return render_template("article.html", story=story)
@@ -3302,40 +3302,177 @@ def admin_feed_toggle(channel_id: str):
     return redirect(url_for("admin_feeds"))
 
 
+#: Seconds to wait on the user's Lobotomy server. Its /api/push answers in
+#: milliseconds when idle and ~1s under a running ingest; past this it is down.
+_LOBOTOMY_PUSH_TIMEOUT = 15
+
+
+def _lobotomy_tag(channel_name: str) -> str:
+    """The channel as a Lobotomy tag: lowercase, hyphenated, as its schema wants."""
+    return re.sub(r"[^a-z0-9]+", "-", channel_name.lower()).strip("-")
+
+
+def _story_plain_body(story: dict[str, Any]) -> str:
+    """The story body as plain text, one paragraph per line.
+
+    ``body_html`` is escaped lines joined by ``<br>``; undo exactly that.
+    """
+    lines = story.get("body_html", "").split("<br>")
+    return "\n".join(html.unescape(line) for line in lines).strip()
+
+
+def _lobotomy_payload(story: dict[str, Any], article_url: str) -> dict[str, Any]:
+    """What TubeNews sends to Lobotomy's POST /api/push for one story.
+
+    ``content`` carries the story itself, so Lobotomy stores the text rather
+    than fetching a YouTube page. ``url`` is the public article page when
+    ``base_url`` is configured (it is the link back, and Lobotomy dedupes on
+    it); without one there is no absolute address for the story, so the video
+    at that moment stands in.
+    """
+    video_id = story.get("video_id", "")
+    start = story.get("start_seconds", 0)
+    youtube = f"https://youtu.be/{video_id}?t={start}"
+    channel = story.get("channel_name") or story.get("channel_slug", "").replace("_", " ")
+    parts = []
+    if story.get("dateline"):
+        parts.append(f"*{story['dateline']}*")
+    parts.append(_story_plain_body(story))
+    source = channel
+    if story.get("video_title"):
+        source = f"{channel} — {story['video_title']}" if channel else story["video_title"]
+    footer = ["---"]
+    if source:
+        footer.append(f"Source: {source}")
+    footer.append(f"Watch: {youtube}")
+    if article_url:
+        footer.append(f"TubeNews story: {article_url}")
+    parts.append("\n".join(footer))
+    payload: dict[str, Any] = {
+        "url": article_url or youtube,
+        "title": story.get("title", "") or "Untitled",
+        "content": "\n\n".join(parts) + "\n",
+        "source": "tubenews",
+    }
+    tag = _lobotomy_tag(channel)
+    if tag:
+        payload["tags"] = [tag]
+    if channel:
+        payload["author"] = channel
+    return payload
+
+
+def _lobotomy_host_allowed(host: str) -> bool:
+    """False when *host* resolves to a non-public address.
+
+    This route makes the TubeNews server POST to a URL any registered user
+    types in, so without this it would reach the server's own loopback and
+    LAN. ``lobotomy_allow_private_hosts: true`` in config.json lifts it for a
+    deployment whose Lobotomy genuinely lives on a private network.
+    """
+    import ipaddress  # pylint: disable=import-outside-toplevel
+    import socket  # pylint: disable=import-outside-toplevel
+    try:
+        if json.loads(CONFIG_FILE.read_text()).get("lobotomy_allow_private_hosts"):
+            return True
+    except Exception:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, UnicodeError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        addr = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+        if not addr.is_global:
+            return False
+    return True
+
+
 @app.route("/api/lobotomy-push", methods=["POST"])
 @login_required
 @limiter.limit("20 per minute")
 def api_lobotomy_push():
-    """Build Lobotomy redirect URL using the /save endpoint (GET-based)."""
-    data = request.get_json()
-    if not data:
+    """Send one story to the user's Lobotomy reading list, server to server.
+
+    The browser names the story (``video_id`` + ``start_seconds``); the text is
+    read here from ``content/`` rather than trusted from the page. The key goes
+    in an ``Authorization`` header and never into a URL, a response or a log,
+    and the user stays on the feed.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
         return jsonify({"error": "Invalid JSON"}), 400
+    video_id = str(data.get("video_id", "")).strip()
+    try:
+        start_seconds = int(data.get("start_seconds", ""))
+    except (TypeError, ValueError):
+        return jsonify({"error": "start_seconds is required"}), 400
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id):
+        return jsonify({"error": "video_id is required"}), 400
 
-    # Get user's Lobotomy settings from preferences
     prefs = current_user._data.get("preferences", {})
-    lobotomy_url = prefs.get("lobotomy_api_url", "").strip()
-    lobotomy_key = prefs.get("lobotomy_api_key", "").strip()
-
+    lobotomy_url = str(prefs.get("lobotomy_api_url", "")).strip().rstrip("/")
+    lobotomy_key = str(prefs.get("lobotomy_api_key", "")).strip()
     if not lobotomy_url or not lobotomy_key:
         return jsonify({"error": "Lobotomy not configured for this account"}), 400
 
-    try:
-        # Validate URL format
-        if not lobotomy_url.startswith(("http://", "https://")):
-            return jsonify({"error": "Invalid Lobotomy URL (must start with http/https)"}), 400
+    from urllib.parse import urlsplit  # pylint: disable=import-outside-toplevel
+    parsed = urlsplit(lobotomy_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return jsonify({"error": "Invalid Lobotomy URL (must start with http/https)"}), 400
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return jsonify({"error": "Invalid Lobotomy URL (give just the server address)"}), 400
+    if not _lobotomy_host_allowed(parsed.hostname):
+        return jsonify({"error": "Lobotomy URL must be a public address"}), 400
 
-        # Build Lobotomy /save endpoint URL with query parameters
-        from urllib.parse import urlencode
-        params = {
-            "key": lobotomy_key,
-            "url": data.get("url", ""),
-            "title": data.get("title", ""),
-        }
-        redirect_url = f"{lobotomy_url}/save?{urlencode(params)}"
-        return jsonify({"redirect_url": redirect_url})
-    except Exception as e:
-        logger.error(f"Lobotomy redirect URL generation failed: {e}")
-        return jsonify({"error": "Failed to generate Lobotomy URL"}), 500
+    story = _find_story(video_id, start_seconds)
+    if story is None:
+        return jsonify({"error": "Story not found"}), 404
+
+    base = _base_url()
+    article_url = f"{base}/article/{video_id}/{start_seconds}" if base else ""
+    payload = _lobotomy_payload(story, article_url)
+
+    who = current_user.get_id()
+    try:
+        resp = requests.post(
+            f"{lobotomy_url}/api/push",
+            json=payload,
+            headers={"Authorization": f"Bearer {lobotomy_key}"},
+            timeout=_LOBOTOMY_PUSH_TIMEOUT,
+            allow_redirects=False,
+        )
+    except requests.Timeout:
+        logger.warning(f"Lobotomy push for user {who} to {parsed.hostname} timed out")
+        return jsonify({"error": "Timeout — is Lobotomy running?"}), 504
+    except requests.RequestException as exc:
+        # The exception names the URL, never the header, so it is safe to log.
+        logger.warning(f"Lobotomy push for user {who} to {parsed.hostname} failed: "
+                       f"{type(exc).__name__}")
+        return jsonify({"error": "Could not reach Lobotomy"}), 502
+
+    status = resp.status_code
+    logger.info(f"Lobotomy push for user {who}: {video_id}/{start_seconds} -> "
+                f"{parsed.hostname} HTTP {status}")
+    if status in (200, 201):
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        return jsonify({"ok": True, "duplicate": bool(body.get("duplicate"))})
+    # Lobotomy's own error text is not relayed: the response of an arbitrary
+    # server is not ours to echo, and these cover every answer /api/push gives.
+    messages = {
+        401: "Lobotomy rejected the API key",
+        403: "Lobotomy rejected the API key",
+        404: "No push API at that Lobotomy URL",
+        501: "Lobotomy has no push key set up",
+    }
+    return jsonify({"error": messages.get(status, f"Lobotomy answered HTTP {status}")}), 502
 
 
 # ---------------------------------------------------------------------------

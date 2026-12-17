@@ -216,6 +216,35 @@ are wired up instead.
 The toolbar is JavaScript-only, which is why none of it travels into the digest
 email; the email carries the destinations instead.
 
+**🧠 Lobotomize** (shown when the user has set a Lobotomy URL and key on their
+account page) sends the story to their Lobotomy reading list. The page posts
+only `{video_id, start_seconds}` to `POST /api/lobotomy-push`, with the CSRF
+token in `X-CSRFToken`; the reader stays on the feed and the button reports
+"Sent" or "Already in Lobotomy". The server finds the story with
+`_find_story()` (shared with `/article/`), builds the payload with
+`_lobotomy_payload()` and POSTs it to `<lobotomy url>/api/push` with
+`Authorization: Bearer <key>`:
+
+| Field | Value |
+|---|---|
+| `title` | story headline |
+| `content` | dateline, body (one paragraph per line), then `Source:`, `Watch:` and `TubeNews story:` lines |
+| `url` | `<base_url>/article/<video_id>/<start>`; the timestamped YouTube link when `base_url` is unset. Lobotomy dedupes on it |
+| `tags` | `[_lobotomy_tag(channel name)]` — lowercase, hyphenated |
+| `author` | channel name |
+| `source` | `"tubenews"` |
+
+It used to answer the page with a redirect to Lobotomy's `GET /save?key=…&url=<youtube>`:
+the story text was discarded (Lobotomy fetched the YouTube page instead), the
+push key landed in browser history and every access log on the way, and the
+fetch sent no CSRF token so it was refused before reaching the route. The key
+now appears only in that one outbound header — never in a URL, a response or a
+log line. Lobotomy's error text is not relayed: each status maps to a fixed
+message, because the URL is user-supplied and an arbitrary server's response is
+not ours to echo. For the same reason `_lobotomy_host_allowed()` refuses a URL
+that resolves to a loopback, private or link-local address unless
+`lobotomy_allow_private_hosts` is set, and redirects are not followed.
+
 ### Archive search (`tubenews_search.py`)
 
 Read-only search over `content/`, with no MCP or Flask import, so the MCP server
@@ -579,6 +608,7 @@ The queue stores videos sent by YouTube's WebSub hub, pending processing. Each e
 | `email_digest_send_hour` | No | UTC hour (0–23) at which the daemon sends daily digests (default: `7`). The daemon fires at the first processor cycle within that hour. Requires `base_url` to be set. |
 | `max_parallel_feeds` | No | Max channels processed concurrently (default: `1`; capped at number of feeds). Keep at `1` unless you have a paid Gemini tier with higher RPM limits. |
 | `port` | No | Port the Flask web UI listens on (default: `8000`) |
+| `lobotomy_allow_private_hosts` | No | Let the Lobotomize button reach a Lobotomy server on a loopback/private address (default `false`). Users choose that URL and the web server makes the request, so by default only public addresses are allowed. |
 | `tts_provider` | No | TTS vendor for the daily podcast: `google` (default), `deepgram`, `elevenlabs`, `openai`. An unknown value logs a warning and skips synthesis. |
 | `tts_api_key` | No | Vendor API key. **Empty disables the podcast feature entirely** — `_tts_synthesize` returns `None` before any request. For `google` this is a Google Cloud Text-to-Speech key, not a Gemini API key. |
 | `tts_voice_id` | No | Vendor voice identifier (e.g. `en-US-Neural2-J` for Google, `nova` for OpenAI, `aura-asteria-en` for Deepgram). Defaults per provider. |

@@ -136,6 +136,7 @@ state/
 - **Per-channel topic focus** — up to 3 focus lines per subscription filter AI output
 - **Shareable feed page** — public `/feed/<token>.html` and RSS at `/feed/<token>.xml`
 - **Daily email digest** — opt-in morning digest via Resend (requires `resend_api_key` in config)
+- **Lobotomize** — send a story (text, a link back to it, and its channel as a tag) to your [Lobotomy](https://github.com/jepace/Lobotomy) reading list; set the Lobotomy URL and push key on your account page
 - **Admin panel** — manage channels, users, view run history, trigger manual runs
 
 ## Documentation

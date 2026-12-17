@@ -90,6 +90,15 @@ check `feeds.json` into version control (no secrets) while keeping
 
 ## Completed Items
 
+### Lobotomize button sends the story, server to server (December 2026)
+
+`POST /api/lobotomy-push` now reads the story from `content/` and POSTs its
+text, a link back to the article page and the channel as a tag to the user's
+Lobotomy `/api/push`, with the key in a Bearer header. Previously it redirected
+the browser to `GET /save?key=…` with only the YouTube link (and the fetch was
+refused by CSRF before reaching the route). Still open: the push key is stored
+in plaintext in `user.json` and echoed into the account form.
+
 ### Parallel channel processing with all race conditions resolved (March 2026)
 
 `_main_body` now runs channels concurrently via `ThreadPoolExecutor`, capped

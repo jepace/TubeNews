@@ -178,6 +178,8 @@
            data-dateline="{{ story.video_date | e }}"
            data-anchor="s{{ story.video_id }}-{{ story.start_seconds }}"
            data-youtube="https://youtu.be/{{ story.video_id }}?t={{ story.start_seconds }}"
+           data-video-id="{{ story.video_id | e }}"
+           data-start="{{ story.start_seconds }}"
            data-content-hash="{{ story.content_hash | e }}"
            data-body="{{ story.body_html | striptags | e }}"
            {% if story.channel_slug and story.meeting_id %}
@@ -414,6 +416,7 @@ function scrollToFocused() {
   var csrfToken = {{ csrf_token() | tojson }};
   var markReadUrl     = {{ url_for('account_mark_read')     | tojson }};
   var markUnreadUrl   = {{ url_for('account_mark_unread')   | tojson }};
+  var lobotomyPushUrl = {{ url_for('api_lobotomy_push')     | tojson }};
   var markStarredUrl  = {{ url_for('account_mark_starred')  | tojson }};
   var markUnstarredUrl= {{ url_for('account_mark_unstarred')| tojson }};
   var isAll     = {{ (is_all     or False) | tojson }};
@@ -484,52 +487,37 @@ function scrollToFocused() {
   }
 
   function attachLobotomizeBtn(btn) {
+    // The server reads the story and pushes it to Lobotomy itself, so the
+    // page only names which story. Nothing navigates: the reader stays here.
     btn.addEventListener('click', function () {
+      if (btn.disabled) return;
       var bar = btn.closest('.story-toolbar');
-      var title = bar.dataset.title || 'Untitled';
-      var body = bar.dataset.body || '';
-      var youtubeUrl = bar.dataset.youtube || '';
-
       btn.disabled = true;
       btn.textContent = 'Sending…';
 
-      var payload = {
-        title: title,
-        content: body,
-        url: youtubeUrl,
-        tags: [document.querySelector('article').dataset.channelId || ''] // channel as tag
-      };
-
       var ctrl = new AbortController();
-      var timer = setTimeout(function () { ctrl.abort(); }, 10000);
+      var timer = setTimeout(function () { ctrl.abort(); }, 20000);
 
-      fetch('/api/lobotomy-push', {
+      fetch(lobotomyPushUrl, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(payload),
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
+        body: JSON.stringify({
+          video_id: bar.dataset.videoId || '',
+          start_seconds: parseInt(bar.dataset.start || '0', 10)
+        }),
         signal: ctrl.signal
       })
         .then(function (r) {
-          clearTimeout(timer);
-          if (!r.ok) {
-            return r.json().catch(function () {
-              return { error: 'HTTP ' + r.status };
-            }).then(function (err) {
-              throw new Error(err.error || 'Server error');
-            });
-          }
-          return r.json();
+          return r.json().catch(function () {
+            return { error: 'HTTP ' + r.status };
+          }).then(function (data) {
+            if (!r.ok || !data.ok) throw new Error(data.error || 'HTTP ' + r.status);
+            return data;
+          });
         })
         .then(function (data) {
-          if (data.redirect_url) {
-            // Redirect to Lobotomy /save endpoint
-            btn.textContent = 'Opening Lobotomy…';
-            window.location.href = data.redirect_url;
-          } else {
-            throw new Error(data.error || 'Invalid response');
-          }
+          clearTimeout(timer);
+          btn.textContent = data.duplicate ? '🧠 Already in Lobotomy' : '🧠 Sent to Lobotomy';
         })
         .catch(function (err) {
           clearTimeout(timer);
@@ -537,11 +525,10 @@ function scrollToFocused() {
           if (err && err.name === 'AbortError') {
             msg = 'Timeout — is Lobotomy running?';
           } else if (msg === 'Failed to fetch') {
-            msg = 'Could not reach Lobotomy';
+            msg = 'Could not reach TubeNews';
           }
           btn.textContent = '❌ ' + msg;
           btn.disabled = false;
-          // Don't revert on error, keep error message visible
         });
     });
   }
